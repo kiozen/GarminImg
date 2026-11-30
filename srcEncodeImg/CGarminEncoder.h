@@ -1,0 +1,85 @@
+/**********************************************************************************************
+    Copyright (C) 2020 Oliver Eichler <oliver.eichler@gmx.de>
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+**********************************************************************************************/
+
+#pragma once
+
+#include <proj_x.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "helpers/CTempDir.h"
+#include "types/CSubdiv.h"
+
+class CFileGmp;
+
+/** Affine transformation with the semantics of QTransform: operations added later apply to the point first. */
+struct CTransform {
+  double m11 = 1, m12 = 0, m21 = 0, m22 = 1, dx = 0, dy = 0;
+
+  void translate(double x, double y);
+  void scale(double sx, double sy);
+  /** @param a angle in degrees */
+  void rotate(double a);
+  CPointF map(const CPointF& p) const { return {m11 * p.x + m21 * p.y + dx, m12 * p.x + m22 * p.y + dy}; }
+};
+
+/** A tile's pixels as 0xAARRGGBB. */
+struct CImage {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint32_t> pixels;
+};
+
+struct CEncoderOptions {
+  int numThreads = -1;  ///< 1 runs single threaded, more than 1 sets the thread count, else one per core
+  std::string tmpdir;   ///< existing folder for the working folder
+  bool keep = false;    ///< keep the working folder
+};
+
+class CGarminEncoder {
+ public:
+  CGarminEncoder(const std::string& filename, const CEncoderOptions& options);
+  virtual ~CGarminEncoder() = default;
+
+  void splitIntoTiles();
+  void createImage(const std::string& filename, const std::string& description);
+
+ private:
+  void print(const char* format, ...);
+  void exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xsize, uint32_t ysize, const std::string& filename,
+                         const std::string& subfileName);
+  bool isSingleColor(const CImage& img);
+  void saveTile(const CImage& img, const CTransform& trFwd, uint32_t x, uint32_t y, uint32_t xsizeTile,
+                uint32_t ysizeTile, const std::filesystem::path& path, const CProj& proj, uint32_t tileCount,
+                CFileGmp& gmpFile, const std::vector<CSubdiv::number_t>& subdivNumbers);
+  std::mutex mutex;
+
+  CEncoderOptions options;
+  std::string filename;
+  std::string basename;
+  CTempDir tmpdir;
+
+  CPointF ref1;
+  CPointF ref2;
+  CPointF ref3;
+  CPointF ref4;
+};

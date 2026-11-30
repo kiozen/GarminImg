@@ -1,0 +1,576 @@
+/**********************************************************************************************
+    Copyright (C) 2020 Oliver Eichler <oliver.eichler@gmx.de>
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+**********************************************************************************************/
+
+#include "CGarminEncoder.h"
+
+#include <gdal_priv.h>
+#include <ogr_spatialref.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <thread>
+
+#include "CException.h"
+#include "CFileGmp.h"
+#include "CFileImg.h"
+#include "helpers/strings.h"
+
+constexpr uint32_t XSIZE_SUPER_TILE = 5120;
+constexpr uint32_t YSIZE_SUPER_TILE = 5120;
+constexpr uint32_t XSIZE_TILE = 256;
+constexpr uint32_t YSIZE_TILE = 256;
+
+bool is_equal(const double lhs, const double rhs) { return fabs(lhs - rhs) <= std::numeric_limits<double>::epsilon(); }
+
+void CTransform::translate(double x, double y) {
+  dx += x * m11 + y * m21;
+  dy += y * m22 + x * m12;
+}
+
+void CTransform::scale(double sx, double sy) {
+  m11 *= sx;
+  m12 *= sx;
+  m21 *= sy;
+  m22 *= sy;
+}
+
+void CTransform::rotate(double a) {
+  const double rad = a * M_PI / 180.0;
+  const double s = std::sin(rad);
+  const double c = std::cos(rad);
+  const double t11 = c * m11 + s * m21;
+  const double t12 = c * m12 + s * m22;
+  const double t21 = -s * m11 + c * m21;
+  const double t22 = -s * m12 + c * m22;
+  m11 = t11;
+  m12 = t12;
+  m21 = t21;
+  m22 = t22;
+}
+
+static CTransform geoTransform(GDALDataset* dataset) {
+  double adfGeoTransform[6];
+  dataset->GetGeoTransform(adfGeoTransform);
+
+  CTransform trFwd;
+  trFwd.translate(adfGeoTransform[0], adfGeoTransform[3]);
+  trFwd.scale(adfGeoTransform[1], adfGeoTransform[5]);
+
+  if (adfGeoTransform[4] != 0.0) {
+    trFwd.rotate(std::atan(adfGeoTransform[2] / adfGeoTransform[4]));
+  }
+  return trFwd;
+}
+
+static std::string proj4Of(GDALDataset* dataset) {
+  const OGRSpatialReference* oSRS = dataset->GetSpatialRef();
+  char* proj4 = nullptr;
+  oSRS->exportToProj4(&proj4);
+  std::string str = proj4 ? proj4 : "";
+  CPLFree(proj4);
+  return str;
+}
+
+/** @brief Write the image's RGB as baseline JPEG, quality 75; alpha is dropped. */
+static void writeJpeg(const CImage& img, const std::string& path) {
+  GDALDriver* driverMem = GetGDALDriverManager()->GetDriverByName("MEM");
+  GDALDriver* driverJpeg = GetGDALDriverManager()->GetDriverByName("JPEG");
+  if (driverMem == nullptr || driverJpeg == nullptr) {
+    throw CException("GDAL lacks the MEM or JPEG driver.");
+  }
+
+  std::vector<uint8_t> rgb(size_t(img.width) * img.height * 3);
+  for (size_t i = 0; i < img.pixels.size(); i++) {
+    const uint32_t pixel = img.pixels[i];
+    rgb[3 * i + 0] = (pixel >> 16) & 0xFF;
+    rgb[3 * i + 1] = (pixel >> 8) & 0xFF;
+    rgb[3 * i + 2] = pixel & 0xFF;
+  }
+
+  GDALDataset* mem = driverMem->Create("", img.width, img.height, 3, GDT_Byte, nullptr);
+  if (mem == nullptr) {
+    throw CException("Failed to create tile " + path);
+  }
+  CPLErr err = mem->RasterIO(GF_Write, 0, 0, img.width, img.height, rgb.data(), img.width, img.height, GDT_Byte, 3,
+                             nullptr, 3, 3 * img.width, 1);
+  GDALDataset* jpeg = nullptr;
+  if (err == CE_None) {
+    const char* options[] = {"QUALITY=75", nullptr};
+    jpeg = driverJpeg->CreateCopy(path.c_str(), mem, FALSE, const_cast<char**>(options), nullptr, nullptr);
+  }
+  GDALClose(mem);
+  if (jpeg == nullptr) {
+    throw CException("Failed to write tile " + path);
+  }
+  GDALClose(jpeg);
+}
+
+[[noreturn]] static void fatal(const char* msg) {
+  std::cerr << msg << std::endl;
+  std::abort();
+}
+
+CGarminEncoder::CGarminEncoder(const std::string& filename, const CEncoderOptions& options)
+    : options(options),
+      filename(std::filesystem::absolute(filename).string()),
+      basename(std::filesystem::path(filename).filename().string().substr(
+          0, std::filesystem::path(filename).filename().string().find('.'))),
+      tmpdir(options.tmpdir + "/" + basename + "_") {
+  if (!tmpdir.isValid()) {
+    throw CException("Could not create temp. working directory in: " + options.tmpdir);
+  }
+  tmpdir.setAutoRemove(!options.keep);
+}
+
+void CGarminEncoder::print(const char* format, ...) {
+  std::lock_guard<std::mutex> lock(mutex);
+  va_list args;
+  va_start(args, format);
+  vfprintf(stdout, format, args);
+  va_end(args);
+}
+
+bool CGarminEncoder::isSingleColor(const CImage& img) {
+  if (img.pixels.empty()) {
+    return true;
+  }
+  const uint32_t color = img.pixels.front();
+  return std::all_of(img.pixels.begin(), img.pixels.end(), [color](uint32_t pixel) { return pixel == color; });
+}
+
+void CGarminEncoder::splitIntoTiles() {
+  GDALDataset* dataset = (GDALDataset*)GDALOpen(filename.c_str(), GA_ReadOnly);
+  if (nullptr == dataset) {
+    throw CException("Failed to load raster map: " + filename);
+  }
+
+  // ------- setup projection ---------------
+  CProj proj(proj4Of(dataset), "EPSG:4326");
+
+  if (!proj.isValid()) {
+    GDALClose(dataset);
+    throw CException("No georeference information found. " + filename);
+  }
+
+  // ------- conversion matrix ---------------
+  const CTransform trFwd = geoTransform(dataset);
+
+  // ------- bounds and sanity checks ---------------
+  uint32_t xsize_px = dataset->GetRasterXSize();
+  uint32_t ysize_px = dataset->GetRasterYSize();
+
+  ref1 = trFwd.map({0, 0});
+  ref2 = trFwd.map({double(xsize_px), 0});
+  ref3 = trFwd.map({double(xsize_px), double(ysize_px)});
+  ref4 = trFwd.map({0, double(ysize_px)});
+
+  // projection sanity check. We support Mercator-like projections like:
+  // "+proj=merc" or "+proj=longlat"
+  CPointF _ref1 = ref1;
+  CPointF _ref2 = ref2;
+  CPointF _ref3 = ref3;
+  CPointF _ref4 = ref4;
+
+  if (proj.isSrcLatLong()) {
+    _ref1 *= DEG_TO_RAD;
+    _ref2 *= DEG_TO_RAD;
+    _ref3 *= DEG_TO_RAD;
+    _ref4 *= DEG_TO_RAD;
+  }
+
+  proj.transform(_ref1, PJ_FWD);
+  proj.transform(_ref2, PJ_FWD);
+  proj.transform(_ref3, PJ_FWD);
+  proj.transform(_ref4, PJ_FWD);
+
+  if (!is_equal(_ref1.y, _ref2.y) || !is_equal(_ref3.y, _ref4.y) || !is_equal(_ref1.x, _ref4.x) ||
+      !is_equal(_ref2.x, _ref3.x)) {
+    GDALClose(dataset);
+    throw CException(
+        "Bad projection. Must be Mercator-like ('+proj=merc' or "
+        "'+proj=longlat'). " +
+        filename);
+  }
+
+  // ------- export tiles ---------------
+  uint32_t xoff = 0;
+  uint32_t yoff = 0;
+
+  // subfile names are 8 digits: longitude 3, latitude 2, running number 3; they are the FAT names and map IDs
+  const std::string subFileBaseName = zeroPadded(std::abs(int64_t(std::floor(_ref1.x * RAD_TO_DEG))), 3) +
+                                      zeroPadded(std::abs(int64_t(std::floor(_ref1.y * RAD_TO_DEG))), 2);
+
+  const int N = std::ceil(double(xsize_px) / XSIZE_SUPER_TILE);
+  const int M = std::ceil(double(ysize_px) / YSIZE_SUPER_TILE);
+  if (N * M > 1000) {
+    GDALClose(dataset);
+    throw CException("The map needs " + std::to_string(N * M) +
+                     " subfiles, at most 1000 are supported. Split it into smaller maps: " + filename);
+  }
+
+  int32_t subfileCount = 0;
+  const int numThreads = options.numThreads;
+  std::vector<std::function<void()>> tasks;
+
+  for (int m = 0; m < M; m++) {
+    for (int n = 0; n < N; n++) {
+      std::string subfileName = subFileBaseName + zeroPadded(subfileCount++, 3);
+
+      uint32_t xsize = std::min(XSIZE_SUPER_TILE, xsize_px - xoff);
+      uint32_t ysize = std::min(YSIZE_SUPER_TILE, ysize_px - yoff);
+
+      if (numThreads == 1) {
+        exportSubfileTile(xoff, yoff, xsize, ysize, filename, subfileName);
+      } else {
+        tasks.push_back([this, xoff, yoff, xsize, ysize, subfileName]() {
+          exportSubfileTile(xoff, yoff, xsize, ysize, filename, subfileName);
+        });
+      }
+      xoff += XSIZE_SUPER_TILE;
+    }
+    yoff += YSIZE_SUPER_TILE;
+    xoff = 0;
+  }
+
+  if (!tasks.empty()) {
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    const size_t workers = std::min(tasks.size(), size_t(numThreads > 1 ? numThreads : cores));
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    for (size_t i = 0; i < workers; i++) {
+      pool.emplace_back([&tasks, &next]() {
+        for (size_t t = next++; t < tasks.size(); t = next++) {
+          try {
+            tasks[t]();
+          } catch (const CException& e) {
+            std::cerr << e.what();
+            exit(-1);
+          }
+        }
+      });
+    }
+    for (std::thread& thread : pool) {
+      thread.join();
+    }
+  }
+
+  GDALClose(dataset);
+}
+
+void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xsize, uint32_t ysize,
+                                       const std::string& filename, const std::string& subfileName) {
+  GDALDataset* dataset = nullptr;
+  try {
+    dataset = (GDALDataset*)GDALOpen(filename.c_str(), GA_ReadOnly);
+    if (nullptr == dataset) {
+      throw CException("Failed to load raster map: " + filename);
+    }
+
+    // ------- setup color table ---------
+    std::vector<uint32_t> colortable;
+    int rasterBandCount = dataset->GetRasterCount();
+    if (rasterBandCount == 1) {
+      GDALRasterBand* pBand = dataset->GetRasterBand(1);
+
+      if (nullptr == pBand) {
+        GDALClose(dataset);
+        throw CException("No bands in file: " + filename);
+      }
+
+      if (pBand->GetColorInterpretation() == GCI_PaletteIndex) {
+        GDALColorTable* pct = pBand->GetColorTable();
+        for (int i = 0; i < pct->GetColorEntryCount(); ++i) {
+          const GDALColorEntry& e = *pct->GetColorEntry(i);
+          colortable.push_back((uint32_t(e.c4 & 0xFF) << 24) | (uint32_t(e.c1 & 0xFF) << 16) |
+                               (uint32_t(e.c2 & 0xFF) << 8) | uint32_t(e.c3 & 0xFF));
+        }
+      } else if (pBand->GetColorInterpretation() == GCI_GrayIndex) {
+        for (uint32_t i = 0; i < 256; ++i) {
+          colortable.push_back(0xFF000000 | (i << 16) | (i << 8) | i);
+        }
+      } else {
+        GDALClose(dataset);
+        throw CException("File must be 8 bit palette or gray indexed. " + filename);
+      }
+
+      int success = 0;
+      double idx = pBand->GetNoDataValue(&success);
+      if (success) {
+        if ((idx >= 0) && (idx < colortable.size())) {
+          colortable[size_t(idx)] &= 0x00FFFFFF;
+        } else {
+          throw CException("Index for no data value is out of bound. " + filename);
+        }
+      }
+
+      // indices without an entry are transparent black; an empty table is a gray ramp
+      if (colortable.empty()) {
+        for (uint32_t i = 0; i < 256; ++i) {
+          colortable.push_back(0xFF000000 | (i << 16) | (i << 8) | i);
+        }
+      }
+      colortable.resize(256, 0);
+    }
+
+    // ------- setup projection ---------------
+    CProj proj(proj4Of(dataset), "EPSG:4326");
+
+    if (!proj.isValid()) {
+      GDALClose(dataset);
+      throw CException("No georeference information found. " + filename);
+    }
+
+    // ------- conversion matrix ---------------
+    const CTransform trFwd = geoTransform(dataset);
+
+    const std::filesystem::path dir = tmpdir.path();
+
+    CPointF ref1 = trFwd.map({double(xoff), double(yoff)});
+    CPointF ref2 = trFwd.map({double(xoff + xsize), double(yoff + ysize)});
+
+    if (proj.isSrcLatLong()) {
+      ref1 *= DEG_TO_RAD;
+      ref2 *= DEG_TO_RAD;
+    }
+
+    proj.transform(ref1, PJ_FWD);
+    proj.transform(ref2, PJ_FWD);
+
+    const int N = std::ceil(double(xsize) / XSIZE_TILE);
+    const int M = std::ceil(double(ysize) / YSIZE_TILE);
+
+    uint32_t xoffTile = 0;
+    uint32_t yoffTile = 0;
+
+    CFileGmp gmpFile(subfileName);
+    gmpFile.addCopyright("Copyright <someone>");
+    // an empty top level above the levels holding the tiles
+    // numbers only: adding a level re-sorts the levels and invalidates references to subdivisions
+    std::vector<CSubdiv::number_t> levelNumbers;
+    for (uint8_t zoom : {3, 2, 1, 0}) {
+      levelNumbers.push_back(
+          gmpFile.addSubdiv(zoom, ref1.y * RAD_TO_DEG, ref2.x * RAD_TO_DEG, ref2.y * RAD_TO_DEG, ref1.x * RAD_TO_DEG)
+              .number());
+    }
+    for (size_t i = 0; i + 1 < levelNumbers.size(); ++i) {
+      gmpFile.subdivByNumber(levelNumbers[i]).setNext(levelNumbers[i + 1]);
+    }
+
+    const std::vector<CSubdiv::number_t> subdivNumbers(levelNumbers.begin() + 1, levelNumbers.end());
+
+    int32_t tileCount = 0;
+    for (int m = 0; m < M; m++) {
+      for (int n = 0; n < N; n++) {
+        uint32_t xsizeTile = std::min(XSIZE_TILE, xsize - xoffTile) & 0xFFFFFFFC;
+        uint32_t ysizeTile = std::min(YSIZE_TILE, ysize - yoffTile);
+        uint32_t x = xoff + xoffTile;
+        uint32_t y = yoff + yoffTile;
+
+        CImage img;
+        img.width = xsizeTile;
+        img.height = ysizeTile;
+
+        if (rasterBandCount == 1) {
+          GDALRasterBand* pBand = dataset->GetRasterBand(1);
+
+          std::vector<uint8_t> indices(size_t(xsizeTile) * ysizeTile);
+          CPLErr err = pBand->RasterIO(GF_Read, x, y, xsizeTile, ysizeTile, indices.data(), xsizeTile, ysizeTile,
+                                       GDT_Byte, 0, 0);
+          if (err != CE_None) {
+            throw CException("Failed to export tile from " + subfileName);
+          }
+
+          img.pixels.resize(indices.size());
+          for (size_t i = 0; i < indices.size(); i++) {
+            img.pixels[i] = colortable[indices[i]];
+          }
+
+        } else {
+          img.pixels.assign(size_t(xsizeTile) * ysizeTile, 0xFFFFFFFF);
+
+          std::vector<uint8_t> buffer(size_t(xsizeTile) * ysizeTile);
+
+          for (int b = 1; b <= rasterBandCount; ++b) {
+            GDALRasterBand* pBand = dataset->GetRasterBand(b);
+
+            CPLErr err = pBand->RasterIO(GF_Read, x, y, xsizeTile, ysizeTile, buffer.data(), xsizeTile, ysizeTile,
+                                         GDT_Byte, 0, 0);
+            if (err != CE_None) {
+              throw CException("Failed to export tile from " + subfileName);
+            }
+
+            // bands other than red, green, blue and alpha are ignored
+            int shift = -1;
+            switch (pBand->GetColorInterpretation()) {
+              case GCI_RedBand:
+                shift = 16;
+                break;
+              case GCI_GreenBand:
+                shift = 8;
+                break;
+              case GCI_BlueBand:
+                shift = 0;
+                break;
+              case GCI_AlphaBand:
+                shift = 24;
+                break;
+              default:
+                break;
+            }
+            if (shift >= 0) {
+              const uint32_t mask = ~(uint32_t(0xFF) << shift);
+              for (size_t i = 0; i < buffer.size(); ++i) {
+                img.pixels[i] = (img.pixels[i] & mask) | (uint32_t(buffer[i]) << shift);
+              }
+            }
+          }
+        }
+        saveTile(img, trFwd, x, y, xsizeTile, ysizeTile, dir, proj, ++tileCount, gmpFile, subdivNumbers);
+
+        xoffTile += XSIZE_TILE;
+      }
+      yoffTile += XSIZE_TILE;
+      xoffTile = 0;
+    }
+
+    gmpFile.write(dir);
+
+    // tileCount counts single coloured tiles too, which are not stored
+    if (gmpFile.storedTiles() == 0) {
+      gmpFile.remove(dir);
+    }
+
+    print("Exported tiles for sub-file %s \n", subfileName.c_str());
+  } catch (const CException& e) {
+    fatal(e.what());
+  }
+
+  if (dataset) {
+    GDALClose(dataset);
+  }
+}
+
+void CGarminEncoder::saveTile(const CImage& img, const CTransform& trFwd, uint32_t x, uint32_t y, uint32_t xsizeTile,
+                              uint32_t ysizeTile, const std::filesystem::path& path, const CProj& proj,
+                              uint32_t tileCount, CFileGmp& gmpFile,
+                              const std::vector<CSubdiv::number_t>& subdivNumbers) {
+  if (!isSingleColor(img)) {
+    // unique across subfiles: they are encoded in parallel into the same folder
+    const std::string tilepath = (path / (gmpFile.getName() + "_" + zeroPadded(tileCount, 5) + ".jpg")).string();
+    writeJpeg(img, tilepath);
+
+    CPointF ref1 = trFwd.map({double(x), double(y)});
+    CPointF ref2 = trFwd.map({double(x + xsizeTile), double(y + ysizeTile)});
+
+    if (proj.isSrcLatLong()) {
+      ref1 *= DEG_TO_RAD;
+      ref2 *= DEG_TO_RAD;
+    }
+
+    proj.transform(ref1, PJ_FWD);
+    proj.transform(ref2, PJ_FWD);
+
+    gmpFile.addTile(tilepath, ref1.y * RAD_TO_DEG, ref2.x * RAD_TO_DEG, ref2.y * RAD_TO_DEG, ref1.x * RAD_TO_DEG,
+                    subdivNumbers);
+
+    std::filesystem::remove(tilepath);
+  }
+}
+
+void CGarminEncoder::createImage(const std::string& filename, const std::string& description) {
+  CFileImg tableFAT;
+  tableFAT.setDescription(description);
+  const std::filesystem::path& dir = tmpdir.path();
+
+  char hash[16];
+  snprintf(hash, sizeof(hash), "%X", tableFAT.hash());
+  const std::string filenameMps = std::string(hash) + ".mps";
+  const std::filesystem::path pathMps = dir / filenameMps;
+
+  std::ofstream fileMps(pathMps, std::ios::binary | std::ios::trunc);
+  if (!fileMps) {
+    throw CException("Failed to open file " + pathMps.string());
+  }
+  bytes_t mps;
+
+  // the description with its terminating 0
+  const uint16_t lengthDescription = description.size() + 1;
+  const char* desc = description.c_str();
+  uint16_t idProduct = 1;
+  uint16_t idFamily = 2300;
+
+  std::vector<std::filesystem::path> files;
+  for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.is_regular_file()) {
+      files.push_back(entry.path());
+    }
+  }
+  std::sort(files.begin(), files.end(),
+            [](const std::filesystem::path& a, const std::filesystem::path& b) { return a.filename() < b.filename(); });
+
+  // map blocks, product block, mapset block
+  for (const std::filesystem::path& path : files) {
+    if (filenameMps == path.filename().string()) {
+      continue;
+    }
+
+    tableFAT << path;
+
+    const std::string& name = path.filename().string();
+    const uint32_t mapId = toUInt(name.substr(0, name.find('.')));
+    put8(mps, 0x4c);
+    put16(mps, 8 + 2 * lengthDescription + 9);
+    put16(mps, idProduct);
+    put16(mps, idFamily);
+    put32(mps, mapId);
+    append(mps, desc, lengthDescription);
+    append(mps, desc, lengthDescription);
+    put8(mps, 0);  // empty area name
+    put32(mps, mapId);
+    put32(mps, 0);
+  }
+
+  put8(mps, 0x46);
+  put16(mps, 4 + lengthDescription);
+  put16(mps, idProduct);
+  put16(mps, idFamily);
+  append(mps, desc, lengthDescription);
+
+  put8(mps, 0x56);
+  put16(mps, lengthDescription + 1);
+  append(mps, desc, lengthDescription);
+  put8(mps, 0);
+
+  write(fileMps, mps);
+  fileMps.close();
+  if (!fileMps) {
+    throw CException("Failed to write file " + pathMps.string());
+  }
+  tableFAT << pathMps;
+  tableFAT.finalize();
+
+  tableFAT.write(filename);
+}
