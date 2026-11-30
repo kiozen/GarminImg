@@ -29,9 +29,10 @@ The raster is any file GDAL reads, either
 - one 8 bit band with a colour table or gray values, or
 - red, green, blue and optionally alpha bands (other bands are ignored).
 
-Its projection must keep longitude and latitude lines straight: `+proj=merc` or `+proj=longlat`. The raster is cut
-into subfiles of 5120 × 5120 px, at most 1000, and those into tiles of 256 × 256 px. Tiles of a single colour are
-left out.
+A raster in a projection other than EPSG:4326 or EPSG:3857 is reprojected to EPSG:3857 (cubic resampling, a
+colour table expanded to RGBA first). The raster is cut into subfiles of 5120 × 5120 px, at most 1000, and those into
+tiles of 256 × 256 px. Each tile is cut to the pixels with map; pixels without map (outside the raster, NoData,
+alpha 0) are black. Tiles of a single colour are left out.
 
 | Option | Meaning | Default |
 |---|---|---|

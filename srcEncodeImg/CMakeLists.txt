@@ -16,6 +16,7 @@ set(SRCS
     headers/CHdrLbl.cpp
     helpers/COutline.cpp
     helpers/CImgGeometry.cpp
+    helpers/CRaster.cpp
     helpers/CTempDir.cpp
     helpers/CTreKey.cpp
     helpers/cp1252.cpp
@@ -60,6 +61,7 @@ set(HDRS
     helpers/bytes.h
     helpers/COutline.h
     helpers/CImgGeometry.h
+    helpers/CRaster.h
     helpers/CTempDir.h
     helpers/CTreKey.h
     helpers/cp1252.h

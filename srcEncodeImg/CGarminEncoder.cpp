@@ -36,6 +36,7 @@
 #include "CException.h"
 #include "CFileGmp.h"
 #include "CFileImg.h"
+#include "helpers/CRaster.h"
 #include "helpers/strings.h"
 
 constexpr uint32_t XSIZE_SUPER_TILE = 5120;
@@ -87,6 +88,9 @@ static CTransform geoTransform(GDALDataset* dataset) {
 
 static std::string proj4Of(GDALDataset* dataset) {
   const OGRSpatialReference* oSRS = dataset->GetSpatialRef();
+  if (oSRS == nullptr) {
+    return "";
+  }
   char* proj4 = nullptr;
   oSRS->exportToProj4(&proj4);
   std::string str = proj4 ? proj4 : "";
@@ -94,7 +98,7 @@ static std::string proj4Of(GDALDataset* dataset) {
   return str;
 }
 
-/** @brief Write the image's RGB as baseline JPEG, quality 75; alpha is dropped. */
+/** @brief Write the image as baseline JPEG, quality 75; colours are blended onto black by their alpha. */
 static void writeJpeg(const CImage& img, const std::string& path) {
   GDALDriver* driverMem = GetGDALDriverManager()->GetDriverByName("MEM");
   GDALDriver* driverJpeg = GetGDALDriverManager()->GetDriverByName("JPEG");
@@ -105,9 +109,10 @@ static void writeJpeg(const CImage& img, const std::string& path) {
   std::vector<uint8_t> rgb(size_t(img.width) * img.height * 3);
   for (size_t i = 0; i < img.pixels.size(); i++) {
     const uint32_t pixel = img.pixels[i];
-    rgb[3 * i + 0] = (pixel >> 16) & 0xFF;
-    rgb[3 * i + 1] = (pixel >> 8) & 0xFF;
-    rgb[3 * i + 2] = pixel & 0xFF;
+    const uint32_t alpha = pixel >> 24;
+    rgb[3 * i + 0] = (((pixel >> 16) & 0xFF) * alpha + 127) / 255;
+    rgb[3 * i + 1] = (((pixel >> 8) & 0xFF) * alpha + 127) / 255;
+    rgb[3 * i + 2] = ((pixel & 0xFF) * alpha + 127) / 255;
   }
 
   GDALDataset* mem = driverMem->Create("", img.width, img.height, 3, GDT_Byte, nullptr);
@@ -161,17 +166,55 @@ bool CGarminEncoder::isSingleColor(const CImage& img) {
   return std::all_of(img.pixels.begin(), img.pixels.end(), [color](uint32_t pixel) { return pixel == color; });
 }
 
+bool CGarminEncoder::cropToMap(CImage& img, uint32_t& xoff, uint32_t& yoff) {
+  // bounding box of the pixels with alpha > 0
+  uint32_t x0 = img.width, y0 = img.height, x1 = 0, y1 = 0;
+  for (uint32_t y = 0; y < img.height; y++) {
+    for (uint32_t x = 0; x < img.width; x++) {
+      if (img.pixels[size_t(y) * img.width + x] >> 24) {
+        x0 = std::min(x0, x);
+        x1 = std::max(x1, x + 1);
+        y0 = std::min(y0, y);
+        y1 = std::max(y1, y + 1);
+      }
+    }
+  }
+  if (x0 >= x1) {
+    return false;
+  }
+
+  // the width stays a multiple of 4, widened to the left where the tile ends
+  const uint32_t width = std::min(img.width, (x1 - x0 + 3) & ~3u);
+  x0 = std::min(x0, img.width - width);
+  const uint32_t height = y1 - y0;
+  if (width == img.width && height == img.height) {
+    xoff = yoff = 0;
+    return true;
+  }
+
+  std::vector<uint32_t> pixels(size_t(width) * height);
+  for (uint32_t y = 0; y < height; y++) {
+    std::copy_n(img.pixels.begin() + size_t(y0 + y) * img.width + x0, width, pixels.begin() + size_t(y) * width);
+  }
+  img.pixels = std::move(pixels);
+  img.width = width;
+  img.height = height;
+  xoff = x0;
+  yoff = y0;
+  return true;
+}
+
 void CGarminEncoder::splitIntoTiles() {
-  GDALDataset* dataset = (GDALDataset*)GDALOpen(filename.c_str(), GA_ReadOnly);
-  if (nullptr == dataset) {
-    throw CException("Failed to load raster map: " + filename);
+  const CRaster raster(filename);
+  GDALDataset* dataset = raster.dataset();
+  if (raster.reprojected()) {
+    print("Reprojecting %s to EPSG:3857\n", filename.c_str());
   }
 
   // ------- setup projection ---------------
   CProj proj(proj4Of(dataset), "EPSG:4326");
 
   if (!proj.isValid()) {
-    GDALClose(dataset);
     throw CException("No georeference information found. " + filename);
   }
 
@@ -187,8 +230,7 @@ void CGarminEncoder::splitIntoTiles() {
   ref3 = trFwd.map({double(xsize_px), double(ysize_px)});
   ref4 = trFwd.map({0, double(ysize_px)});
 
-  // projection sanity check. We support Mercator-like projections like:
-  // "+proj=merc" or "+proj=longlat"
+  // longitude and latitude lines must be straight: EPSG:4326 and EPSG:3857 are read as they are, others warped
   CPointF _ref1 = ref1;
   CPointF _ref2 = ref2;
   CPointF _ref3 = ref3;
@@ -208,11 +250,7 @@ void CGarminEncoder::splitIntoTiles() {
 
   if (!is_equal(_ref1.y, _ref2.y) || !is_equal(_ref3.y, _ref4.y) || !is_equal(_ref1.x, _ref4.x) ||
       !is_equal(_ref2.x, _ref3.x)) {
-    GDALClose(dataset);
-    throw CException(
-        "Bad projection. Must be Mercator-like ('+proj=merc' or "
-        "'+proj=longlat'). " +
-        filename);
+    throw CException("Longitude and latitude lines are not straight in " + filename);
   }
 
   // ------- export tiles ---------------
@@ -222,7 +260,6 @@ void CGarminEncoder::splitIntoTiles() {
   const int N = std::ceil(double(xsize_px) / XSIZE_SUPER_TILE);
   const int M = std::ceil(double(ysize_px) / YSIZE_SUPER_TILE);
   if (N * M > 1000) {
-    GDALClose(dataset);
     throw CException("The map needs " + std::to_string(N * M) +
                      " subfiles, at most 1000 are supported. Split it into smaller maps: " + filename);
   }
@@ -234,7 +271,6 @@ void CGarminEncoder::splitIntoTiles() {
                                            zeroPadded(std::abs(int64_t(std::floor(_ref1.y * RAD_TO_DEG))), 2) + "000")
                                   : toUInt(options.map.mapname);
   if (uint64_t(firstMapId) + N * M - 1 > 99999999) {
-    GDALClose(dataset);
     throw CException("The map needs " + std::to_string(N * M) + " map IDs; counted up from " +
                      zeroPadded(firstMapId, 8) + " they exceed 99999999.");
   }
@@ -284,18 +320,13 @@ void CGarminEncoder::splitIntoTiles() {
       thread.join();
     }
   }
-
-  GDALClose(dataset);
 }
 
 void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xsize, uint32_t ysize,
                                        const std::string& filename, const std::string& subfileName) {
-  GDALDataset* dataset = nullptr;
   try {
-    dataset = (GDALDataset*)GDALOpen(filename.c_str(), GA_ReadOnly);
-    if (nullptr == dataset) {
-      throw CException("Failed to load raster map: " + filename);
-    }
+    const CRaster raster(filename);
+    GDALDataset* dataset = raster.dataset();
 
     // ------- setup color table ---------
     std::vector<uint32_t> colortable;
@@ -304,7 +335,6 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
       GDALRasterBand* pBand = dataset->GetRasterBand(1);
 
       if (nullptr == pBand) {
-        GDALClose(dataset);
         throw CException("No bands in file: " + filename);
       }
 
@@ -320,7 +350,6 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
           colortable.push_back(0xFF000000 | (i << 16) | (i << 8) | i);
         }
       } else {
-        GDALClose(dataset);
         throw CException("File must be 8 bit palette or gray indexed. " + filename);
       }
 
@@ -347,7 +376,6 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
     CProj proj(proj4Of(dataset), "EPSG:4326");
 
     if (!proj.isValid()) {
-      GDALClose(dataset);
       throw CException("No georeference information found. " + filename);
     }
 
@@ -431,9 +459,14 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
               throw CException("Failed to export tile from " + subfileName);
             }
 
-            // bands other than red, green, blue and alpha are ignored
+            // bands other than gray, red, green, blue and alpha are ignored
             int shift = -1;
             switch (pBand->GetColorInterpretation()) {
+              case GCI_GrayIndex:
+                for (size_t i = 0; i < buffer.size(); ++i) {
+                  img.pixels[i] = (img.pixels[i] & 0xFF000000) | (uint32_t(buffer[i]) * 0x010101);
+                }
+                break;
               case GCI_RedBand:
                 shift = 16;
                 break;
@@ -457,7 +490,12 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
             }
           }
         }
-        saveTile(img, trFwd, x, y, xsizeTile, ysizeTile, dir, proj, ++tileCount, gmpFile, subdivNumbers);
+        uint32_t xcrop = 0;
+        uint32_t ycrop = 0;
+        if (cropToMap(img, xcrop, ycrop)) {
+          saveTile(img, trFwd, x + xcrop, y + ycrop, img.width, img.height, dir, proj, ++tileCount, gmpFile,
+                   subdivNumbers);
+        }
 
         xoffTile += XSIZE_TILE;
       }
@@ -475,10 +513,6 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
     print("Exported tiles for sub-file %s \n", subfileName.c_str());
   } catch (const CException& e) {
     fatal(e.what());
-  }
-
-  if (dataset) {
-    GDALClose(dataset);
   }
 }
 

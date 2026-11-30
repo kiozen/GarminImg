@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.dont_write_bytecode = True  # no __pycache__ in the source tree
@@ -471,6 +473,130 @@ class MapOptions(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn(message, run.stderr + run.stdout)
                 self.assertFalse(os.path.exists(out))
+
+
+# ---------------------------------------------------------------- input projections and transparency
+
+class Input(unittest.TestCase):
+    """Rasters in other projections are reprojected; pixels without map are black; tiles are cut to the map.
+
+    The rasters' colours encode the position (rasters.make_gradient), so every tile pixel is checked against the
+    source pixel at the same longitude and latitude."""
+    # name: (width, height, lon, lat, pixel, epsg, kind, transparent)
+    CASES = {
+        # transverse projections: the map's border runs diagonally through the tiles
+        'utm_rgb': (900, 700, 17.8, 50.9, 12.0, 32633, 'rgb', None),
+        'gk_palette_nodata': (800, 600, 11.4, 48.2, 15.0, 31468, 'palette',
+                              lambda x, y: (x - 400) ** 2 + (y - 300) ** 2 < 60 ** 2),
+        'utm_gray': (700, 500, 13.5, 47.4, 20.0, 32632, 'gray', None),
+        'etrs89_longlat': (600, 400, 10.1, 52.3, 4.0e-5, 4258, 'rgb', None),
+        # read as it is: a transparent triangle top left and one fully transparent tile (column 2, row 0)
+        'wgs84_alpha': (1000, 700, 9.2, 49.1, 3.0e-5, 4326, 'rgb',
+                        lambda x, y: (x + y < 300) | ((x >= 512) & (x < 768) & (y < 256))),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.results = {}
+        for name, (w, h, lon, lat, pixel, epsg, kind, transparent) in cls.CASES.items():
+            d = os.path.join(_WORK.name, 'input_' + name)
+            os.makedirs(os.path.join(d, 'tmp'))
+            tif = os.path.join(d, name + '.tif')
+            rasters.make_gradient(tif, w, h, lon, lat, pixel, epsg, kind, transparent)
+            run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), tif], cwd=d, capture_output=True,
+                                 text=True)
+            cls.results[name] = (run, tif, os.path.join(d, 'test.img'))
+
+    def tiles(self, name):
+        """(record, RGB array) of every tile on the most detailed level."""
+        from osgeo import gdal
+        run, tif, path = self.results[name]
+        self.assertEqual(run.returncode, 0, run.stderr)
+        img = imglib.Img(path)
+        out = []
+        for key in img.names('GMP'):
+            g = imglib.Gmp(img.file_data(key))
+            for r in g.records[3]:
+                mem = '/vsimem/%s_%d.jpg' % (name, r.index)
+                gdal.FileFromMemBuffer(mem, bytes(g.jpeg(r.index, r.size)))
+                ds = gdal.Open(mem)
+                rgb = np.dstack([ds.GetRasterBand(b).ReadAsArray() for b in (1, 2, 3)]).astype(int)
+                ds = None
+                gdal.Unlink(mem)
+                out.append((r, rgb))
+        return out
+
+    def test_reprojected(self):
+        for name, case in self.CASES.items():
+            with self.subTest(case=name):
+                run = self.results[name][0]
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual('Reprojecting' in run.stdout, case[5] not in (4326, 3857), run.stdout)
+
+    def test_pixels(self):
+        """Inside the map a tile pixel has the source's colour at its position; outside the map it is black."""
+        deg = 360 / 2 ** 32
+        for name, (w, h, lon, lat, pixel, epsg, kind, transparent) in self.CASES.items():
+            with self.subTest(case=name):
+                to_px = rasters.lonlat_to_pixel(self.results[name][1])
+                inside = outside = 0
+                for r, rgb in self.tiles(name):
+                    th, tw = rgb.shape[:2]
+                    for fy in (0.02, 0.1, 0.3, 0.5, 0.7, 0.9, 0.98):
+                        for fx in (0.02, 0.1, 0.3, 0.5, 0.7, 0.9, 0.98):
+                            px, py = int(fx * tw), int(fy * th)
+                            plon = r.west * deg + (px + 0.5) / tw * (r.east - r.west) * deg
+                            plat = r.north * deg - (py + 0.5) / th * (r.north - r.south) * deg
+                            sx, sy = to_px(plon, plat)
+                            got = rgb[py, px].tolist()
+                            # 8 px (a JPEG block) away from edges: ringing next to black
+                            map_px = 8 <= sx < w - 8 and 8 <= sy < h - 8
+                            if map_px and transparent is not None:
+                                tx, ty = int(sx), int(sy)
+                                near = transparent(*np.mgrid[tx - 8:tx + 9, ty - 8:ty + 9])
+                                if near.any():
+                                    if near.all():
+                                        map_px = False
+                                    else:
+                                        continue  # on the edge of a transparent area
+                            elif not (map_px or sx < -8 or sx >= w + 8 or sy < -8 or sy >= h + 8):
+                                continue  # on the map's edge
+                            if map_px:
+                                inside += 1
+                                self.assertAlmostEqual(got[0], rasters.gradient_value(sx, w), delta=8,
+                                                       msg=(r.index, px, py, got))
+                                if kind == 'rgb':
+                                    self.assertAlmostEqual(got[1], rasters.gradient_value(sy, h), delta=8,
+                                                           msg=(r.index, px, py, got))
+                            else:
+                                outside += 1
+                                self.assertLess(max(got), 16, (r.index, px, py, got))
+                self.assertGreater(inside, 0)
+                # transverse projections and transparent areas leave pixels without map inside the tiles
+                if transparent is not None or epsg in (32632, 32633, 31468):
+                    self.assertGreater(outside, 0)
+
+    def test_cropped(self):
+        """Tile widths are multiples of 4; a tile's first and last row and its first and last 4 columns hold map."""
+        for name in self.CASES:
+            with self.subTest(case=name):
+                for r, rgb in self.tiles(name):
+                    th, tw = rgb.shape[:2]
+                    self.assertEqual(tw % 4, 0, r.index)
+                    has_map = rgb.max(axis=2) >= 24
+                    for part, label in ((has_map[0], 'top'), (has_map[-1], 'bottom'), (has_map[:, :4], 'left'),
+                                        (has_map[:, -4:], 'right')):
+                        self.assertTrue(part.any(), (r.index, label))
+
+    def test_transparent_tile_left_out(self):
+        """In wgs84_alpha the tile at column 2, row 0 is fully transparent: no record covers its centre."""
+        run, tif, path = self.results['wgs84_alpha']
+        p2l = rasters.pixel_to_lonlat(tif)
+        clon, clat = p2l(640, 128)
+        deg = 360 / 2 ** 32
+        for r, rgb in self.tiles('wgs84_alpha'):
+            covers = r.west * deg < clon < r.east * deg and r.south * deg < clat < r.north * deg
+            self.assertFalse(covers, r.index)
 
 
 if __name__ == '__main__':

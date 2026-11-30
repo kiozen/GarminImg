@@ -82,6 +82,9 @@ class CGarminEncoder {
   void exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xsize, uint32_t ysize, const std::string& filename,
                          const std::string& subfileName);
   bool isSingleColor(const CImage& img);
+  /** @brief Crop img to the bounding box of its pixels with alpha > 0, the width a multiple of 4.
+      @return false if no pixel has alpha > 0; else xoff, yoff are the crop's offset in the tile */
+  static bool cropToMap(CImage& img, uint32_t& xoff, uint32_t& yoff);
   void saveTile(const CImage& img, const CTransform& trFwd, uint32_t x, uint32_t y, uint32_t xsizeTile,
                 uint32_t ysizeTile, const std::filesystem::path& path, const CProj& proj, uint32_t tileCount,
                 CFileGmp& gmpFile, const std::vector<CSubdiv::number_t>& subdivNumbers);

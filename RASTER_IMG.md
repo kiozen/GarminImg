@@ -118,7 +118,7 @@ Copyright strings (`\0` terminated) follow the GMP header and the TRE header. A 
 
 ## 3. Levels and subdivisions
 
-The raster is cut into subfiles and each subfile into JPEG tiles of 256 × 256 px. A subfile has four levels:
+The raster is cut into subfiles and each subfile into JPEG tiles of at most 256 × 256 px. A subfile has four levels:
 
 | Zoom | Bits | Content |
 |---|---|---|
@@ -336,7 +336,7 @@ copyrights, one name per tile. The tile names are free text.
   in this table.
 - LBL29: the JPEG files, concatenated.
 
-The tiles are baseline JPEG, 256 × 256 px, with any JFIF density.
+The tiles are baseline JPEG, at most 256 × 256 px, with any JFIF density; their size need not be square.
 
 ---
 
