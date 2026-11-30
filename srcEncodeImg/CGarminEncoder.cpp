@@ -219,10 +219,6 @@ void CGarminEncoder::splitIntoTiles() {
   uint32_t xoff = 0;
   uint32_t yoff = 0;
 
-  // subfile names are 8 digits: longitude 3, latitude 2, running number 3; they are the FAT names and map IDs
-  const std::string subFileBaseName = zeroPadded(std::abs(int64_t(std::floor(_ref1.x * RAD_TO_DEG))), 3) +
-                                      zeroPadded(std::abs(int64_t(std::floor(_ref1.y * RAD_TO_DEG))), 2);
-
   const int N = std::ceil(double(xsize_px) / XSIZE_SUPER_TILE);
   const int M = std::ceil(double(ysize_px) / YSIZE_SUPER_TILE);
   if (N * M > 1000) {
@@ -231,13 +227,25 @@ void CGarminEncoder::splitIntoTiles() {
                      " subfiles, at most 1000 are supported. Split it into smaller maps: " + filename);
   }
 
+  // subfile names are the FAT names and map IDs, 8 digits: the map name counted up, or longitude 3,
+  // latitude 2, running number 3
+  const uint32_t firstMapId = options.map.mapname.empty()
+                                  ? toUInt(zeroPadded(std::abs(int64_t(std::floor(_ref1.x * RAD_TO_DEG))), 3) +
+                                           zeroPadded(std::abs(int64_t(std::floor(_ref1.y * RAD_TO_DEG))), 2) + "000")
+                                  : toUInt(options.map.mapname);
+  if (uint64_t(firstMapId) + N * M - 1 > 99999999) {
+    GDALClose(dataset);
+    throw CException("The map needs " + std::to_string(N * M) + " map IDs; counted up from " +
+                     zeroPadded(firstMapId, 8) + " they exceed 99999999.");
+  }
+
   int32_t subfileCount = 0;
   const int numThreads = options.numThreads;
   std::vector<std::function<void()>> tasks;
 
   for (int m = 0; m < M; m++) {
     for (int n = 0; n < N; n++) {
-      std::string subfileName = subFileBaseName + zeroPadded(subfileCount++, 3);
+      std::string subfileName = zeroPadded(firstMapId + subfileCount++, 8);
 
       uint32_t xsize = std::min(XSIZE_SUPER_TILE, xsize_px - xoff);
       uint32_t ysize = std::min(YSIZE_SUPER_TILE, ysize_px - yoff);
@@ -366,7 +374,8 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
     uint32_t yoffTile = 0;
 
     CFileGmp gmpFile(subfileName);
-    gmpFile.addCopyright("Copyright <someone>");
+    gmpFile.addCopyright(options.map.copyright);
+    gmpFile.setDrawPriority(options.map.drawPriority);
     // an empty top level above the levels holding the tiles
     // numbers only: adding a level re-sorts the levels and invalidates references to subdivisions
     std::vector<CSubdiv::number_t> levelNumbers;
@@ -500,9 +509,10 @@ void CGarminEncoder::saveTile(const CImage& img, const CTransform& trFwd, uint32
   }
 }
 
-void CGarminEncoder::createImage(const std::string& filename, const std::string& description) {
+void CGarminEncoder::createImage(const std::string& filename) {
+  const CMapInfo& map = options.map;
   CFileImg tableFAT;
-  tableFAT.setDescription(description);
+  tableFAT.setDescription(map.description);
   const std::filesystem::path& dir = tmpdir.path();
 
   char hash[16];
@@ -516,11 +526,10 @@ void CGarminEncoder::createImage(const std::string& filename, const std::string&
   }
   bytes_t mps;
 
-  // the description with its terminating 0
-  const uint16_t lengthDescription = description.size() + 1;
-  const char* desc = description.c_str();
-  uint16_t idProduct = 1;
-  uint16_t idFamily = 2300;
+  const std::string& familyName = map.familyName.empty() ? map.description : map.familyName;
+  const std::string& seriesName = map.seriesName.empty() ? map.description : map.seriesName;
+  // a string with its terminating 0
+  auto putString = [&mps](const std::string& str) { append(mps, str.c_str(), str.size() + 1); };
 
   std::vector<std::filesystem::path> files;
   for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(dir)) {
@@ -542,26 +551,26 @@ void CGarminEncoder::createImage(const std::string& filename, const std::string&
     const std::string& name = path.filename().string();
     const uint32_t mapId = toUInt(name.substr(0, name.find('.')));
     put8(mps, 0x4c);
-    put16(mps, 8 + 2 * lengthDescription + 9);
-    put16(mps, idProduct);
-    put16(mps, idFamily);
+    put16(mps, 8 + seriesName.size() + 1 + map.description.size() + 1 + map.areaName.size() + 1 + 8);
+    put16(mps, map.productId);
+    put16(mps, map.familyId);
     put32(mps, mapId);
-    append(mps, desc, lengthDescription);
-    append(mps, desc, lengthDescription);
-    put8(mps, 0);  // empty area name
+    putString(seriesName);
+    putString(map.description);
+    putString(map.areaName);
     put32(mps, mapId);
     put32(mps, 0);
   }
 
   put8(mps, 0x46);
-  put16(mps, 4 + lengthDescription);
-  put16(mps, idProduct);
-  put16(mps, idFamily);
-  append(mps, desc, lengthDescription);
+  put16(mps, 4 + familyName.size() + 1);
+  put16(mps, map.productId);
+  put16(mps, map.familyId);
+  putString(familyName);
 
   put8(mps, 0x56);
-  put16(mps, lengthDescription + 1);
-  append(mps, desc, lengthDescription);
+  put16(mps, familyName.size() + 2);
+  putString(familyName);
   put8(mps, 0);
 
   write(fileMps, mps);

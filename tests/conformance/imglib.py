@@ -69,6 +69,7 @@ class Img:
         self.e1, self.e2 = d[0x61], d[0x62]
         self.blocksize = 1 << (self.e1 + self.e2)
         self.fat_start = d[0x40] * 512
+        self.description = (d[0x49:0x5D] + d[0x65:0x83]).rstrip(b'\0 ')
         self.entries = []
         o = self.fat_start
         while o + 512 <= len(d) and d[o] == 0x01:
@@ -160,6 +161,7 @@ class Gmp:
         self.ext_type_counts = (u16(d, t + 0x94), u16(d, t + 0x96), u16(d, t + 0x98))
         self.key = d[t + 0x9A:t + 0xAA]
         self.map_id = u32(d, t + 0x74)
+        self.draw_priority = d[t + 0x40]
         self.map_id2 = u32(d, t + 0xCF) if self.tre_len > 0xD2 else None
 
         o, n = self.tre1

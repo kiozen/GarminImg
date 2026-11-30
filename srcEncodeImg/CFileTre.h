@@ -52,6 +52,7 @@ class CFileTre {
   CSubdiv& addSubdiv(uint8_t zoom, double northbound, double eastbound, double southbound, double westbound);
 
   void setMapNumber(const std::string& str) { hdrTre.setMapId(str); }
+  void setDrawPriority(uint8_t priority) { hdrTre.setDrawPriority(priority); }
 
   std::vector<CMapLevel>& maplevels() { return tre1.maplevels(); }
 

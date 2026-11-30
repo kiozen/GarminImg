@@ -13,7 +13,9 @@ record use 360°/2^32 (map units << 8).
 |---|---|---|
 | 0x000 | 0x200 | IMG header |
 | 0x040 | 1 | FAT start in 512-byte sectors |
+| 0x049 | 20 | description, characters 1–20 |
 | 0x061, 0x062 | 1 + 1 | block size = 2^(e1 + e2), e.g. e1 = 9, e2 = 7 for 64 KiB |
+| 0x065 | 30 | description, characters 21–50 |
 | FAT start | n × 0x200 | FAT entries |
 
 ### IMG header geometry
@@ -80,7 +82,7 @@ block.
 | Block | Type | Body |
 |---|---|---|
 | map | 0x4C | product ID u16, family ID u16, map number u32 (= map ID), series name\0, map description\0, area name\0, hex number u32 (= map ID), 0 u32 |
-| product | 0x46 | product ID u16, family ID u16, description\0 |
+| product | 0x46 | product ID u16, family ID u16, family name\0 |
 | mapset | 0x56 | name\0, 0x00 |
 
 ---

@@ -37,6 +37,7 @@ class CFileGmp {
   void write(const std::filesystem::path& path);
 
   void addCopyright(const std::string& str);
+  void setDrawPriority(uint8_t priority) { tre.setDrawPriority(priority); }
   CSubdiv& addSubdiv(uint8_t maplevel, double northbound, double eastbound, double southbound, double westbound);
   CSubdiv& subdivByNumber(CSubdiv::number_t number) { return tre.subdivByNumber(number); }
   const std::string& getName() const { return name; }

@@ -49,6 +49,7 @@ class CHdrTre : public IHdrSubfile {
   void setBoundary(double northbound, double eastbound, double southbound, double westbound);
   void setMapId(const std::string& str);
   uint32_t mapId() const { return data_.map_id; }
+  void setDrawPriority(uint8_t priority) { data_.render_prio[0] = priority; }
   void setNumExtPolygons(uint16_t n) { data_.polyg2_types_num = n; }
 
  protected:

@@ -30,6 +30,7 @@
 #include "CException.h"
 #include "CGarminEncoder.h"
 #include "helpers/cp1252.h"
+#include "helpers/strings.h"
 #include "version.h"
 
 static std::string helpText(const std::string& tmpPath) {
@@ -42,18 +43,37 @@ static std::string helpText(const std::string& tmpPath) {
          "5120 x 5120 px, at most 1000; tiles of one colour are left out.\n"
          "\n"
          "Options:\n"
-         "  -o, --output <file>  IMG file to write, replaced if it exists. Default: test.img\n"
-         "  -n, --name <name>    Map name, shown in the device's map list; at most 50 characters,\n"
-         "                       stored in codepage 1252. Default: \"Taufers test map\"\n"
-         "  -j <threads>         Subfiles encoded in parallel; 1 runs single threaded.\n"
-         "                       Default: one per CPU core\n"
-         "  --tmpdir <dir>       Existing folder for the working folder <raster name>_XXXXXX, which is\n"
-         "                       removed at the end. Default: " +
+         "  -o, --output <file>         IMG file to write, replaced if it exists. Default: test.img\n"
+         "  -j <threads>                Subfiles encoded in parallel; 1 runs single threaded.\n"
+         "                              Default: one per CPU core\n"
+         "  --tmpdir <dir>              Existing folder for the working folder <raster name>_XXXXXX, which\n"
+         "                              is removed at the end. Default: " +
          tmpPath +
          "\n"
-         "  --keep               Keep the working folder (subfiles and MPS file).\n"
-         "  -h, --help           Show this help.\n"
-         "  -v, --version        Show the version.\n";
+         "  --keep                      Keep the working folder (subfiles and MPS file).\n"
+         "  -h, --help                  Show this help.\n"
+         "  -v, --version               Show the version.\n"
+         "\n"
+         "Map options (values as --option=value or --option value; text is stored in codepage 1252):\n"
+         "  -n, --mapname <number>      Map ID of the first subfile, 8 digits; the next subfiles count up.\n"
+         "                              Default: longitude 3, latitude 2 and running number 3 digits\n"
+         "  --description <text>        Map name, shown in the device's map list; at most 50 characters.\n"
+         "                              Default: \"Taufers test map\"\n"
+         "  --family-id <number>        Family ID, 1 to 65535. Default: 2300\n"
+         "  --product-id <number>       Product ID within the family, 1 to 65535. Default: 1\n"
+         "  --family-name <text>        Family name. Default: the description\n"
+         "  --series-name <text>        Series name. Default: the description\n"
+         "  --area-name <text>          Area name. Default: empty\n"
+         "  --copyright-message <text>  Copyright message. Default: \"Copyright <someone>\"\n"
+         "  --draw-priority <number>    Draw priority, 0 to 255; maps with higher values are drawn on top.\n"
+         "                              Default: 20\n";
+}
+
+/** @brief Parse a decimal number in [min, max]; false if str is no such number. */
+static bool parseNumber(const std::string& str, uint32_t min, uint32_t max, uint32_t& number) {
+  bool ok = false;
+  number = toUInt(str, &ok);
+  return ok && number >= min && number <= max;
 }
 
 int main(int argc, char** argv) {
@@ -64,8 +84,8 @@ int main(int argc, char** argv) {
 
   CEncoderOptions options;
   options.tmpdir = tmpPath;
+  CMapInfo& map = options.map;
   std::string output = "test.img";
-  std::string name = "Taufers test map";
   std::vector<std::string> sourcefiles;
 
   auto fail = [&](const std::string& msg) {
@@ -108,8 +128,46 @@ int main(int argc, char** argv) {
       exit(0);
     } else if (is("-o", "--output")) {
       output = value(arg, inlineValue("-o", "--output"));
-    } else if (is("-n", "--name")) {
-      name = value(arg, inlineValue("-n", "--name"));
+    } else if (is("-n", "--mapname")) {
+      map.mapname = value(arg, inlineValue("-n", "--mapname"));
+      if (map.mapname.size() != 8 || map.mapname.find_first_not_of("0123456789") != std::string::npos) {
+        fail("The map name must be a number of 8 digits: '" + map.mapname + "'.");
+      }
+    } else if (is(nullptr, "--description")) {
+      const std::string str = value(arg, inlineValue(nullptr, "--description"));
+      map.description = utf8ToCp1252(str);
+      // the IMG header holds 50 characters
+      if (map.description.empty() || map.description.size() > 50) {
+        fail("The description must have 1 to 50 characters: '" + str + "'.");
+      }
+    } else if (is(nullptr, "--family-id") || is(nullptr, "--product-id")) {
+      const bool family = is(nullptr, "--family-id");
+      const std::string str = value(arg, inlineValue(nullptr, family ? "--family-id" : "--product-id"));
+      uint32_t number = 0;
+      if (!parseNumber(str, 1, 65535, number)) {
+        fail(std::string(family ? "The family ID" : "The product ID") + " must be 1 to 65535: '" + str + "'.");
+      }
+      (family ? map.familyId : map.productId) = number;
+    } else if (is(nullptr, "--draw-priority")) {
+      const std::string str = value(arg, inlineValue(nullptr, "--draw-priority"));
+      uint32_t number = 0;
+      if (!parseNumber(str, 0, 255, number)) {
+        fail("The draw priority must be 0 to 255: '" + str + "'.");
+      }
+      map.drawPriority = number;
+    } else if (is(nullptr, "--family-name") || is(nullptr, "--series-name") || is(nullptr, "--area-name") ||
+               is(nullptr, "--copyright-message")) {
+      const std::string option = arg.substr(0, arg.find('='));
+      const std::string str = value(arg, inlineValue(nullptr, option.c_str()));
+      const std::string str1252 = utf8ToCp1252(str);
+      if (str1252.size() > 255) {
+        fail("'" + option + "' takes at most 255 characters.");
+      }
+      // labels are converted by LBL, so the copyright stays UTF-8
+      (option == "--family-name"   ? map.familyName
+       : option == "--series-name" ? map.seriesName
+       : option == "--area-name"   ? map.areaName
+                                   : map.copyright) = option == "--copyright-message" ? str : str1252;
     } else if (arg == "--keep") {
       options.keep = true;
     } else if (arg == "--tmpdir" || arg.rfind("--tmpdir=", 0) == 0) {
@@ -132,12 +190,6 @@ int main(int argc, char** argv) {
     fail(sourcefiles.empty() ? "No raster given." : "Only one raster can be given.");
   }
 
-  // checked before the tiles are encoded: the IMG header holds 50 characters
-  const std::string name1252 = utf8ToCp1252(name);
-  if (name1252.empty() || name1252.size() > 50) {
-    fail("The map name must have 1 to 50 characters: '" + name + "'.");
-  }
-
   int result = 0;
   GDALAllRegister();
   // no .aux.xml next to the tiles: every file in the working folder goes into the IMG
@@ -145,7 +197,7 @@ int main(int argc, char** argv) {
   try {
     CGarminEncoder encoder(sourcefiles[0], options);
     encoder.splitIntoTiles();
-    encoder.createImage(output, name1252);
+    encoder.createImage(output);
   } catch (const CException& e) {
     std::cerr << e.what();
     result = -1;

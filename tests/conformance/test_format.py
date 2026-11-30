@@ -392,5 +392,86 @@ class Limits(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(d, 'test.img')))
 
 
+# ---------------------------------------------------------------- map options
+
+class MapOptions(unittest.TestCase):
+    """Map ID, names, IDs, copyright and draw priority given on the command line."""
+    OPTIONS = ['--mapname=12345678', '--description', 'Grüne Karte', '--family-id=4711', '--product-id', '7',
+               '--family-name=Familie', '--series-name=Serie', '--area-name=Gebiet',
+               '--copyright-message=© Ich', '--draw-priority=31']
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = os.path.join(_WORK.name, 'map_options')
+        os.makedirs(os.path.join(cls.dir, 'tmp'))
+        # three subfiles wide, the middle one blank: map IDs are counted per subfile, blank ones included
+        cls.tif = os.path.join(cls.dir, 'map.tif')
+        blank = tuple((c, 0) for c in range(20, 40))
+        rasters.make(cls.tif, 3 * SUPER, 256, 9.5, 48.2, 3.0e-5, 'palette', 4326, blank)
+        run = cls.run_encoder(cls.OPTIONS)
+        if run.returncode != 0:
+            raise AssertionError('encoder failed: ' + run.stderr)
+        cls.img = imglib.Img(os.path.join(cls.dir, 'test.img'))
+
+    @classmethod
+    def run_encoder(cls, options):
+        return subprocess.run([ENCODER, '--tmpdir', os.path.join(cls.dir, 'tmp')] + options + [cls.tif], cwd=cls.dir,
+                              capture_output=True, text=True)
+
+    def test_map_ids(self):
+        self.assertEqual(self.img.names('GMP'), ['12345678.GMP', '12345680.GMP'])
+        for key in self.img.names('GMP'):
+            g = imglib.Gmp(self.img.file_data(key))
+            self.assertEqual((g.map_id, g.map_id2), (int(key[:8]), int(key[:8])))
+            self.assertEqual(g.key, imglib.tre_key(g.map_id, g.tre_len))
+
+    def test_mps(self):
+        blocks, _ = imglib.parse_mps(self.img.file_data(self.img.names('MPS')[0]))
+        self.assertEqual([t for t, _ in blocks], [0x4C, 0x4C, 0x46, 0x56])
+        for (_, body), number in zip(blocks, (12345678, 12345680)):
+            m = imglib.parse_map_block(body)
+            self.assertEqual((m['product'], m['family'], m['number'], m['hex']), (7, 4711, number, number))
+            self.assertEqual((m['series'], m['description'], m['area']), (b'Serie', 'Grüne Karte'.encode('cp1252'),
+                                                                            b'Gebiet'))
+            self.assertEqual(m['trailing'], 0)
+        self.assertEqual(blocks[2][1], bytes([7, 0, 0x67, 0x12]) + b'Familie\0')
+        self.assertEqual(blocks[3][1], b'Familie\0\0')
+
+    def test_gmp(self):
+        for key in self.img.names('GMP'):
+            g = imglib.Gmp(self.img.file_data(key))
+            self.assertEqual(g.draw_priority, 31)
+            self.assertIn('© Ich'.encode('cp1252'), [g.labels[o] for o in g.copyright_labels])
+
+    def test_img_description(self):
+        self.assertEqual(self.img.description, 'Grüne Karte'.encode('cp1252'))
+
+    def test_defaults(self):
+        """Without the options: names from the description, family 2300, product 1, priority 20."""
+        img = encode('two_subfiles_one_empty')['img']
+        blocks, _ = imglib.parse_mps(img.file_data(img.names('MPS')[0]))
+        m = imglib.parse_map_block(blocks[0][1])
+        self.assertEqual((m['product'], m['family']), (1, 2300))
+        self.assertEqual((m['series'], m['description'], m['area']), (b'Taufers test map', b'Taufers test map', b''))
+        self.assertEqual(blocks[-2][1][4:], b'Taufers test map\0')
+        self.assertEqual(blocks[-1][1], b'Taufers test map\0\0')
+        self.assertEqual(img.description, b'Taufers test map')
+        g = imglib.Gmp(img.file_data(img.names('GMP')[0]))
+        self.assertEqual(g.draw_priority, 20)
+
+    def test_rejected(self):
+        for options, message in ((['--mapname=1234567'], '8 digits'), (['-n', '1234567a'], '8 digits'),
+                                 (['--mapname=99999999'], 'exceed 99999999'),
+                                 (['--family-id=0'], '1 to 65535'), (['--product-id=65536'], '1 to 65535'),
+                                 (['--draw-priority=256'], '0 to 255'), (['--description=' + 'x' * 51], '1 to 50'),
+                                 (['--area-name=' + 'x' * 256], 'at most 255'), (['--name=x'], 'Unknown option')):
+            with self.subTest(options=options):
+                out = os.path.join(self.dir, 'rejected.img')
+                run = self.run_encoder(options + ['-o', out])
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(message, run.stderr + run.stdout)
+                self.assertFalse(os.path.exists(out))
+
+
 if __name__ == '__main__':
     unittest.main()

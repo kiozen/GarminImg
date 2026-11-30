@@ -49,10 +49,24 @@ struct CImage {
   std::vector<uint32_t> pixels;
 };
 
+/** Map identity; strings in codepage 1252, the copyright in UTF-8. */
+struct CMapInfo {
+  std::string mapname;                            ///< first subfile's map ID, 8 digits; empty: from the position
+  std::string description = "Taufers test map";   ///< IMG header and MPS map blocks, at most 50 characters
+  std::string familyName;                         ///< MPS product and mapset blocks; empty: description
+  std::string seriesName;                         ///< MPS map blocks; empty: description
+  std::string areaName;                           ///< MPS map blocks
+  std::string copyright = "Copyright <someone>";  ///< TRE3 copyright label, UTF-8
+  uint16_t familyId = 2300;
+  uint16_t productId = 1;
+  uint8_t drawPriority = 0x14;
+};
+
 struct CEncoderOptions {
   int numThreads = -1;  ///< 1 runs single threaded, more than 1 sets the thread count, else one per core
   std::string tmpdir;   ///< existing folder for the working folder
   bool keep = false;    ///< keep the working folder
+  CMapInfo map;
 };
 
 class CGarminEncoder {
@@ -61,7 +75,7 @@ class CGarminEncoder {
   virtual ~CGarminEncoder() = default;
 
   void splitIntoTiles();
-  void createImage(const std::string& filename, const std::string& description);
+  void createImage(const std::string& filename);
 
  private:
   void print(const char* format, ...);
