@@ -31,6 +31,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <thread>
 
 #include "CException.h"
@@ -86,16 +87,41 @@ static CTransform geoTransform(GDALDataset* dataset) {
   return trFwd;
 }
 
-static std::string proj4Of(GDALDataset* dataset) {
-  const OGRSpatialReference* oSRS = dataset->GetSpatialRef();
-  if (oSRS == nullptr) {
-    return "";
+using pj_context_t = std::unique_ptr<PJ_CONTEXT, decltype(&proj_context_destroy)>;
+using pj_t = std::unique_ptr<PJ, decltype(&proj_destroy)>;
+
+/** @brief A PROJ context of its own: PROJ objects must not be shared between threads. */
+static pj_context_t newContext() {
+  pj_context_t ctx(proj_context_create(), proj_context_destroy);
+  if (ctx == nullptr) {
+    throw CException("Failed to create a PROJ context.");
   }
-  char* proj4 = nullptr;
-  oSRS->exportToProj4(&proj4);
-  std::string str = proj4 ? proj4 : "";
-  CPLFree(proj4);
-  return str;
+  return ctx;
+}
+
+/** @brief Transformation from the dataset's projection to EPSG:4326, longitude first, in degrees. */
+static pj_t toLonLatOf(PJ_CONTEXT* ctx, GDALDataset* dataset, const std::string& filename) {
+  const OGRSpatialReference* srs = dataset->GetSpatialRef();
+  if (srs == nullptr) {
+    throw CException("No georeference information found. " + filename);
+  }
+  char* wkt = nullptr;
+  const char* const options[] = {"FORMAT=WKT2_2019", nullptr};
+  srs->exportToWkt(&wkt, options);
+  pj_t pj(proj_create_crs_to_crs(ctx, wkt ? wkt : "", "EPSG:4326", nullptr), proj_destroy);
+  CPLFree(wkt);
+  if (pj != nullptr) {
+    pj.reset(proj_normalize_for_visualization(ctx, pj.get()));
+  }
+  if (pj == nullptr) {
+    throw CException("No georeference information found. " + filename);
+  }
+  return pj;
+}
+
+static CPointF transform(PJ* pj, const CPointF& pt) {
+  const PJ_COORD c = proj_trans(pj, PJ_FWD, proj_coord(pt.x, pt.y, 0, 0));
+  return {c.xy.x, c.xy.y};
 }
 
 /** @brief Write the image as baseline JPEG, quality 75; colours are blended onto black by their alpha. */
@@ -212,11 +238,8 @@ void CGarminEncoder::splitIntoTiles() {
   }
 
   // ------- setup projection ---------------
-  CProj proj(proj4Of(dataset), "EPSG:4326");
-
-  if (!proj.isValid()) {
-    throw CException("No georeference information found. " + filename);
-  }
+  const pj_context_t ctx = newContext();
+  const pj_t toLonLat = toLonLatOf(ctx.get(), dataset, filename);
 
   // ------- conversion matrix ---------------
   const CTransform trFwd = geoTransform(dataset);
@@ -231,22 +254,10 @@ void CGarminEncoder::splitIntoTiles() {
   ref4 = trFwd.map({0, double(ysize_px)});
 
   // longitude and latitude lines must be straight: EPSG:4326 and EPSG:3857 are read as they are, others warped
-  CPointF _ref1 = ref1;
-  CPointF _ref2 = ref2;
-  CPointF _ref3 = ref3;
-  CPointF _ref4 = ref4;
-
-  if (proj.isSrcLatLong()) {
-    _ref1 *= DEG_TO_RAD;
-    _ref2 *= DEG_TO_RAD;
-    _ref3 *= DEG_TO_RAD;
-    _ref4 *= DEG_TO_RAD;
-  }
-
-  proj.transform(_ref1, PJ_FWD);
-  proj.transform(_ref2, PJ_FWD);
-  proj.transform(_ref3, PJ_FWD);
-  proj.transform(_ref4, PJ_FWD);
+  const CPointF _ref1 = transform(toLonLat.get(), ref1);
+  const CPointF _ref2 = transform(toLonLat.get(), ref2);
+  const CPointF _ref3 = transform(toLonLat.get(), ref3);
+  const CPointF _ref4 = transform(toLonLat.get(), ref4);
 
   if (!is_equal(_ref1.y, _ref2.y) || !is_equal(_ref3.y, _ref4.y) || !is_equal(_ref1.x, _ref4.x) ||
       !is_equal(_ref2.x, _ref3.x)) {
@@ -267,8 +278,8 @@ void CGarminEncoder::splitIntoTiles() {
   // subfile names are the FAT names and map IDs, 8 digits: the map name counted up, or longitude 3,
   // latitude 2, running number 3
   const uint32_t firstMapId = options.map.mapname.empty()
-                                  ? toUInt(zeroPadded(std::abs(int64_t(std::floor(_ref1.x * RAD_TO_DEG))), 3) +
-                                           zeroPadded(std::abs(int64_t(std::floor(_ref1.y * RAD_TO_DEG))), 2) + "000")
+                                  ? toUInt(zeroPadded(std::abs(int64_t(std::floor(_ref1.x))), 3) +
+                                           zeroPadded(std::abs(int64_t(std::floor(_ref1.y))), 2) + "000")
                                   : toUInt(options.map.mapname);
   if (uint64_t(firstMapId) + N * M - 1 > 99999999) {
     throw CException("The map needs " + std::to_string(N * M) + " map IDs; counted up from " +
@@ -373,27 +384,16 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
     }
 
     // ------- setup projection ---------------
-    CProj proj(proj4Of(dataset), "EPSG:4326");
-
-    if (!proj.isValid()) {
-      throw CException("No georeference information found. " + filename);
-    }
+    const pj_context_t ctx = newContext();
+    const pj_t toLonLat = toLonLatOf(ctx.get(), dataset, filename);
 
     // ------- conversion matrix ---------------
     const CTransform trFwd = geoTransform(dataset);
 
     const std::filesystem::path dir = tmpdir.path();
 
-    CPointF ref1 = trFwd.map({double(xoff), double(yoff)});
-    CPointF ref2 = trFwd.map({double(xoff + xsize), double(yoff + ysize)});
-
-    if (proj.isSrcLatLong()) {
-      ref1 *= DEG_TO_RAD;
-      ref2 *= DEG_TO_RAD;
-    }
-
-    proj.transform(ref1, PJ_FWD);
-    proj.transform(ref2, PJ_FWD);
+    const CPointF ref1 = transform(toLonLat.get(), trFwd.map({double(xoff), double(yoff)}));
+    const CPointF ref2 = transform(toLonLat.get(), trFwd.map({double(xoff + xsize), double(yoff + ysize)}));
 
     const int N = std::ceil(double(xsize) / XSIZE_TILE);
     const int M = std::ceil(double(ysize) / YSIZE_TILE);
@@ -408,9 +408,7 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
     // numbers only: adding a level re-sorts the levels and invalidates references to subdivisions
     std::vector<CSubdiv::number_t> levelNumbers;
     for (uint8_t zoom : {3, 2, 1, 0}) {
-      levelNumbers.push_back(
-          gmpFile.addSubdiv(zoom, ref1.y * RAD_TO_DEG, ref2.x * RAD_TO_DEG, ref2.y * RAD_TO_DEG, ref1.x * RAD_TO_DEG)
-              .number());
+      levelNumbers.push_back(gmpFile.addSubdiv(zoom, ref1.y, ref2.x, ref2.y, ref1.x).number());
     }
     for (size_t i = 0; i + 1 < levelNumbers.size(); ++i) {
       gmpFile.subdivByNumber(levelNumbers[i]).setNext(levelNumbers[i + 1]);
@@ -493,7 +491,7 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
         uint32_t xcrop = 0;
         uint32_t ycrop = 0;
         if (cropToMap(img, xcrop, ycrop)) {
-          saveTile(img, trFwd, x + xcrop, y + ycrop, img.width, img.height, dir, proj, ++tileCount, gmpFile,
+          saveTile(img, trFwd, x + xcrop, y + ycrop, img.width, img.height, dir, toLonLat.get(), ++tileCount, gmpFile,
                    subdivNumbers);
         }
 
@@ -517,27 +515,17 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
 }
 
 void CGarminEncoder::saveTile(const CImage& img, const CTransform& trFwd, uint32_t x, uint32_t y, uint32_t xsizeTile,
-                              uint32_t ysizeTile, const std::filesystem::path& path, const CProj& proj,
-                              uint32_t tileCount, CFileGmp& gmpFile,
-                              const std::vector<CSubdiv::number_t>& subdivNumbers) {
+                              uint32_t ysizeTile, const std::filesystem::path& path, PJ* toLonLat, uint32_t tileCount,
+                              CFileGmp& gmpFile, const std::vector<CSubdiv::number_t>& subdivNumbers) {
   if (!isSingleColor(img)) {
     // unique across subfiles: they are encoded in parallel into the same folder
     const std::string tilepath = (path / (gmpFile.getName() + "_" + zeroPadded(tileCount, 5) + ".jpg")).string();
     writeJpeg(img, tilepath);
 
-    CPointF ref1 = trFwd.map({double(x), double(y)});
-    CPointF ref2 = trFwd.map({double(x + xsizeTile), double(y + ysizeTile)});
+    const CPointF ref1 = transform(toLonLat, trFwd.map({double(x), double(y)}));
+    const CPointF ref2 = transform(toLonLat, trFwd.map({double(x + xsizeTile), double(y + ysizeTile)}));
 
-    if (proj.isSrcLatLong()) {
-      ref1 *= DEG_TO_RAD;
-      ref2 *= DEG_TO_RAD;
-    }
-
-    proj.transform(ref1, PJ_FWD);
-    proj.transform(ref2, PJ_FWD);
-
-    gmpFile.addTile(tilepath, ref1.y * RAD_TO_DEG, ref2.x * RAD_TO_DEG, ref2.y * RAD_TO_DEG, ref1.x * RAD_TO_DEG,
-                    subdivNumbers);
+    gmpFile.addTile(tilepath, ref1.y, ref2.x, ref2.y, ref1.x, subdivNumbers);
 
     std::filesystem::remove(tilepath);
   }

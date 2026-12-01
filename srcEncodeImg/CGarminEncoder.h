@@ -18,7 +18,8 @@
 
 #pragma once
 
-#include <proj_x.h>
+#include <point.h>
+#include <proj.h>
 
 #include <cstdint>
 #include <filesystem>
@@ -86,7 +87,7 @@ class CGarminEncoder {
       @return false if no pixel has alpha > 0; else xoff, yoff are the crop's offset in the tile */
   static bool cropToMap(CImage& img, uint32_t& xoff, uint32_t& yoff);
   void saveTile(const CImage& img, const CTransform& trFwd, uint32_t x, uint32_t y, uint32_t xsizeTile,
-                uint32_t ysizeTile, const std::filesystem::path& path, const CProj& proj, uint32_t tileCount,
+                uint32_t ysizeTile, const std::filesystem::path& path, PJ* toLonLat, uint32_t tileCount,
                 CFileGmp& gmpFile, const std::vector<CSubdiv::number_t>& subdivNumbers);
   std::mutex mutex;
 
