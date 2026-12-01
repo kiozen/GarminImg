@@ -18,16 +18,26 @@
 
 #include "helpers/CTempDir.h"
 
-#include <stdlib.h>
-
-#include <vector>
+#include <random>
 
 CTempDir::CTempDir(const std::string& prefix) {
-  std::string templ = prefix + "XXXXXX";
-  std::vector<char> buffer(templ.begin(), templ.end());
-  buffer.push_back('\0');
-  if (mkdtemp(buffer.data()) != nullptr) {
-    path_ = buffer.data();
+  static const char chars[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  std::mt19937 gen(std::random_device{}());
+  std::uniform_int_distribution<size_t> pick(0, sizeof(chars) - 2);
+  for (int attempt = 0; attempt < 100; attempt++) {
+    std::string name = prefix;
+    for (int i = 0; i < 6; i++) {
+      name += chars[pick(gen)];
+    }
+    // false without error: the name is taken
+    std::error_code ec;
+    if (std::filesystem::create_directory(name, ec)) {
+      path_ = name;
+      return;
+    }
+    if (ec) {
+      return;
+    }
   }
 }
 

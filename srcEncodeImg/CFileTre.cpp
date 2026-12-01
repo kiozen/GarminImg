@@ -22,7 +22,7 @@
 #include "helpers/CTreKey.h"
 #include "helpers/strings.h"
 
-CFileTre::CFileTre(const std::string& mapNumber) : tre4(2), tre5(2), tre6(3), mapId(toUInt(mapNumber)) {}
+CFileTre::CFileTre(const std::string& mapNumber) : mapId(toUInt(mapNumber)), tre4(2), tre5(2), tre6(3) {}
 
 CSubdiv& CFileTre::addSubdiv(uint8_t zoom, double northbound, double eastbound, double southbound, double westbound) {
   CMapLevel& maplevel = tre1.maplevel(zoom);

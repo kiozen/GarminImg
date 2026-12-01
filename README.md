@@ -9,7 +9,7 @@ The file format is described in [RASTER_IMG.md](RASTER_IMG.md).
 
 ## Build
 
-Needs CMake 3.20 or later, a C++17 compiler, GDAL (with the JPEG and MEM drivers) and PROJ.
+Needs CMake 3.20 or later, a C++20 compiler, GDAL (with the JPEG and MEM drivers) and PROJ.
 
 ```sh
 cmake -S . -B build -G Ninja

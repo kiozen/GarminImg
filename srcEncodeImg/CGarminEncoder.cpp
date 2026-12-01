@@ -32,6 +32,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <thread>
 
 #include "CException.h"
@@ -60,7 +61,7 @@ void CTransform::scale(double sx, double sy) {
 }
 
 void CTransform::rotate(double a) {
-  const double rad = a * M_PI / 180.0;
+  const double rad = a * std::numbers::pi / 180.0;
   const double s = std::sin(rad);
   const double c = std::cos(rad);
   const double t11 = c * m11 + s * m21;

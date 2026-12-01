@@ -18,12 +18,22 @@
 
 #pragma once
 
+#include <chrono>
 #include <ctime>
 
-/** Current time in UTC. */
+/** Current time in UTC; thread safe, which std::gmtime is not. */
 inline std::tm utcNow() {
-  const std::time_t now = std::time(nullptr);
+  using namespace std::chrono;
+  const sys_seconds now = floor<seconds>(system_clock::from_time_t(std::time(nullptr)));
+  const sys_days day = floor<days>(now);
+  const year_month_day ymd(day);
+  const hh_mm_ss<seconds> hms(now - day);
   std::tm tm{};
-  gmtime_r(&now, &tm);
+  tm.tm_year = int(ymd.year()) - 1900;
+  tm.tm_mon = int(unsigned(ymd.month())) - 1;
+  tm.tm_mday = int(unsigned(ymd.day()));
+  tm.tm_hour = int(hms.hours().count());
+  tm.tm_min = int(hms.minutes().count());
+  tm.tm_sec = int(hms.seconds().count());
   return tm;
 }
