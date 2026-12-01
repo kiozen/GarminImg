@@ -27,6 +27,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <string>
 #include <vector>
 #ifdef __MINGW32__
@@ -37,11 +38,12 @@ class IGarminStrTbl;
 
 #define GARMIN_DEG(x) \
   ((x) < 0x800000 ? (double)(x) * 360.0 / 16777216.0 : (double)((x) - 0x1000000) * 360.0 / 16777216.0)
-#define GARMIN_RAD(x) \
-  ((x) < 0x800000 ? (double)(x) * (2 * M_PI) / 16777216.0 : (double)((x) - 0x1000000) * (2 * M_PI) / 16777216.0)
+#define GARMIN_RAD(x)                                                 \
+  ((x) < 0x800000 ? (double)(x) * (2 * std::numbers::pi) / 16777216.0 \
+                  : (double)((x) - 0x1000000) * (2 * std::numbers::pi) / 16777216.0)
 typedef uint8_t quint24[3];
 
-#pragma pack(1)
+#pragma pack(push, 1)
 struct gmapsupp_imghdr_t {
   uint8_t xorByte = 0;  ///< 0x00000000
   uint8_t byte0x00000001_0x00000007[7] = {0};
@@ -480,11 +482,7 @@ struct subdiv_t {
   void print() const;
 };
 
-#ifdef WIN32
-#pragma pack()
-#else
-#pragma pack(0)
-#endif
+#pragma pack(pop)
 
 struct tile_t {
   void print() const;

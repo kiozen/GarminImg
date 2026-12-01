@@ -28,6 +28,7 @@ code of Konstantin Galichsky (kg@geopainting.com), http://www.geopainting.com
 #include <assert.h>
 
 #include <iostream>
+#include <numbers>
 
 #include "Garmin.h"
 #include "Platform.h"
@@ -334,7 +335,7 @@ uint32_t CGarminPolygon::decode2(int32_t iCenterLon, int32_t iCenterLat, uint32_
     xy.u = GARMIN_RAD(x1);
     xy.v = GARMIN_RAD(y1);
 
-    if (fabs(xy.v) > 2 * M_PI || fabs(xy.u) > 2 * M_PI) {
+    if (fabs(xy.v) > 2 * std::numbers::pi || fabs(xy.u) > 2 * std::numbers::pi) {
       //            qDebug() << "bam";
       //            qDebug() << xy.u << xy.v << pStart << pEnd << (pEnd -
       //            pStart) << (cnt + 1) << line;
