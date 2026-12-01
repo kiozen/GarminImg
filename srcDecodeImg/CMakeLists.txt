@@ -40,6 +40,7 @@ add_executable( ${TARGET_NAME}
 target_link_libraries( ${TARGET_NAME}
     GDAL::GDAL
     PROJ::proj
+    Iconv::Iconv
     common
 )
 

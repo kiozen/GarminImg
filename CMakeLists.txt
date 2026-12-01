@@ -15,6 +15,7 @@ set(LIBRARY_OUTPUT_PATH ${PROJECT_BINARY_DIR}/bin)
 
 find_package(PROJ REQUIRED)
 find_package(GDAL REQUIRED)
+find_package(Iconv REQUIRED)
 
 add_subdirectory(srcCommon)
 add_subdirectory(srcDecodeImg)
