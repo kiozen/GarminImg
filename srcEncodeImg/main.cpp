@@ -44,7 +44,7 @@ static std::string helpText(const std::string& tmpPath) {
          "without map (outside the raster, NoData, alpha 0) are black. Tiles of one colour are left out.\n"
          "\n"
          "Options:\n"
-         "  -o, --output <file>         IMG file to write, replaced if it exists. Default: test.img\n"
+         "  -o, --output <file>         IMG file to write, replaced if it exists. Required.\n"
          "  -j <threads>                Subfiles encoded in parallel; 1 runs single threaded.\n"
          "                              Default: one per CPU core\n"
          "  --tmpdir <dir>              Existing folder for the working folder <raster name>_XXXXXX, which\n"
@@ -59,13 +59,13 @@ static std::string helpText(const std::string& tmpPath) {
          "  -n, --mapname <number>      Map ID of the first subfile, 8 digits; the next subfiles count up.\n"
          "                              Default: longitude 3, latitude 2 and running number 3 digits\n"
          "  --description <text>        Map name, shown in the device's map list; at most 50 characters.\n"
-         "                              Default: \"Taufers test map\"\n"
+         "                              Default: the raster's file name, cut to 50 characters\n"
          "  --family-id <number>        Family ID, 1 to 65535. Default: 2300\n"
          "  --product-id <number>       Product ID within the family, 1 to 65535. Default: 1\n"
          "  --family-name <text>        Family name. Default: the description\n"
          "  --series-name <text>        Series name. Default: the description\n"
          "  --area-name <text>          Area name. Default: empty\n"
-         "  --copyright-message <text>  Copyright message. Default: \"Copyright <someone>\"\n"
+         "  --copyright-message <text>  Copyright message. Default: none\n"
          "  --draw-priority <number>    Draw priority, 0 to 255; maps with higher values are drawn on top.\n"
          "                              Default: 20\n";
 }
@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
   CEncoderOptions options;
   options.tmpdir = tmpPath;
   CMapInfo& map = options.map;
-  std::string output = "test.img";
+  std::string output;
   std::vector<std::string> sourcefiles;
 
   auto fail = [&](const std::string& msg) {
@@ -189,6 +189,12 @@ int main(int argc, char** argv) {
 
   if (sourcefiles.size() != 1) {
     fail(sourcefiles.empty() ? "No raster given." : "Only one raster can be given.");
+  }
+  if (output.empty()) {
+    fail("No IMG file given (-o).");
+  }
+  if (map.description.empty()) {
+    map.description = utf8ToCp1252(std::filesystem::path(sourcefiles[0]).stem().string()).substr(0, 50);
   }
 
   int result = 0;

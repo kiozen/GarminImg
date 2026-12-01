@@ -36,7 +36,7 @@ alpha 0) are black. Tiles of a single colour are left out.
 
 | Option | Meaning | Default |
 |---|---|---|
-| `-o`, `--output <file>` | IMG file to write; an existing one is replaced | `test.img` |
+| `-o`, `--output <file>` | IMG file to write; an existing one is replaced | required |
 | `-j <threads>` | subfiles encoded in parallel; `1` runs single threaded | one per CPU core |
 | `--tmpdir <dir>` | existing folder for the working folder `<raster name>_XXXXXX` | the system's temp folder |
 | `--keep` | keep the working folder (subfiles and MPS file) | |
@@ -48,13 +48,13 @@ Map options take their value as `--option=value` or `--option value`; text is st
 | Option | Meaning | Default |
 |---|---|---|
 | `-n`, `--mapname <number>` | map ID of the first subfile, 8 digits; the next subfiles count up | longitude 3, latitude 2 and running number 3 digits |
-| `--description <text>` | map name shown in the device's map list, at most 50 characters | `Taufers test map` |
+| `--description <text>` | map name shown in the device's map list, at most 50 characters | the raster's file name, cut to 50 characters |
 | `--family-id <number>` | family ID, 1 to 65535 | `2300` |
 | `--product-id <number>` | product ID within the family, 1 to 65535 | `1` |
 | `--family-name <text>` | family name | the description |
 | `--series-name <text>` | series name | the description |
 | `--area-name <text>` | area name | empty |
-| `--copyright-message <text>` | copyright message | `Copyright <someone>` |
+| `--copyright-message <text>` | copyright message | none |
 | `--draw-priority <number>` | 0 to 255; maps with higher values are drawn on top | `20` |
 
 Example:

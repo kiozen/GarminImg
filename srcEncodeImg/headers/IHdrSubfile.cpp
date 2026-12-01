@@ -29,7 +29,8 @@ IHdrSubfile::IHdrSubfile(uint16_t size, const std::string& typeSpecifier) {
 
   assert(typeSpecifier.size() == 3 && "Size of typeSpecifier must be 3");
   const std::string& t = "GARMIN " + typeSpecifier;
-  strncpy(common_.type, t.c_str(), sizeof(common_.type));
+  // 10 characters, no terminator
+  memcpy(common_.type, t.data(), sizeof(common_.type));
 
   const std::tm now = utcNow();
   common_.year = now.tm_year + 1900;

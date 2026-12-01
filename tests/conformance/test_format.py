@@ -61,7 +61,8 @@ def encode(name):
     os.makedirs(os.path.join(d, 'tmp'))
     tif = os.path.join(d, name + '.tif')
     rasters.make(tif, width, height, lon, lat, pixel, kind, epsg, blank)
-    run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), tif], cwd=d, capture_output=True, text=True)
+    run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), '-o', os.path.join(d, 'test.img'), tif], cwd=d,
+                         capture_output=True, text=True)
     if run.returncode != 0:
         raise AssertionError('encoder failed on %s: %s' % (name, run.stderr))
     res = dict(tif=tif, img=imglib.Img(os.path.join(d, 'test.img')), layout=layout(tif, width, height, set(blank)))
@@ -387,8 +388,8 @@ class Limits(unittest.TestCase):
         os.makedirs(os.path.join(d, 'tmp'))
         tif = os.path.join(d, 'huge.tif')
         rasters.make(tif, 33 * SUPER, 32 * SUPER, 10.0, 50.0, 1e-5, 'palette', 4326, sparse=True)
-        run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), tif], cwd=d, capture_output=True,
-                             text=True, timeout=60)
+        run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), '-o', os.path.join(d, 'test.img'), tif],
+                             cwd=d, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('at most 1000', run.stderr + run.stdout)
         self.assertFalse(os.path.exists(os.path.join(d, 'test.img')))
@@ -417,8 +418,9 @@ class MapOptions(unittest.TestCase):
 
     @classmethod
     def run_encoder(cls, options):
-        return subprocess.run([ENCODER, '--tmpdir', os.path.join(cls.dir, 'tmp')] + options + [cls.tif], cwd=cls.dir,
-                              capture_output=True, text=True)
+        # a later -o in options wins
+        return subprocess.run([ENCODER, '--tmpdir', os.path.join(cls.dir, 'tmp'), '-o', os.path.join(cls.dir, 'test.img')] +
+                              options + [cls.tif], cwd=cls.dir, capture_output=True, text=True)
 
     def test_map_ids(self):
         self.assertEqual(self.img.names('GMP'), ['12345678.GMP', '12345680.GMP'])
@@ -449,17 +451,40 @@ class MapOptions(unittest.TestCase):
         self.assertEqual(self.img.description, 'Grüne Karte'.encode('cp1252'))
 
     def test_defaults(self):
-        """Without the options: names from the description, family 2300, product 1, priority 20."""
+        """Without the options: the description is the raster's file name, the names follow it; family 2300,
+        product 1, priority 20; no copyright but the encoder's own."""
         img = encode('two_subfiles_one_empty')['img']
+        name = b'two_subfiles_one_empty'
         blocks, _ = imglib.parse_mps(img.file_data(img.names('MPS')[0]))
         m = imglib.parse_map_block(blocks[0][1])
         self.assertEqual((m['product'], m['family']), (1, 2300))
-        self.assertEqual((m['series'], m['description'], m['area']), (b'Taufers test map', b'Taufers test map', b''))
-        self.assertEqual(blocks[-2][1][4:], b'Taufers test map\0')
-        self.assertEqual(blocks[-1][1], b'Taufers test map\0\0')
-        self.assertEqual(img.description, b'Taufers test map')
+        self.assertEqual((m['series'], m['description'], m['area']), (name, name, b''))
+        self.assertEqual(blocks[-2][1][4:], name + b'\0')
+        self.assertEqual(blocks[-1][1], name + b'\0\0')
+        self.assertEqual(img.description, name)
         g = imglib.Gmp(img.file_data(img.names('GMP')[0]))
         self.assertEqual(g.draw_priority, 20)
+        labels = [g.labels[o] for o in g.copyright_labels]
+        self.assertEqual(len(labels), 1, labels)
+        self.assertTrue(labels[0].startswith(b'Created by '), labels)
+
+    def test_long_file_name(self):
+        """A file name over 50 characters is cut for the description."""
+        d = os.path.join(self.dir, 'long')
+        os.makedirs(os.path.join(d, 'tmp'), exist_ok=True)
+        tif = os.path.join(d, 'x' * 60 + '.tif')
+        rasters.make(tif, 256, 256, 9.5, 48.2, 3.0e-5, 'palette', 4326)
+        out = os.path.join(d, 'long.img')
+        run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), '-o', out, tif], capture_output=True,
+                             text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(imglib.Img(out).description, b'x' * 50)
+
+    def test_output_required(self):
+        run = subprocess.run([ENCODER, '--tmpdir', os.path.join(self.dir, 'tmp'), self.tif], cwd=self.dir,
+                             capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('No IMG file given', run.stderr)
 
     def test_rejected(self):
         for options, message in ((['--mapname=1234567'], '8 digits'), (['-n', '1234567a'], '8 digits'),
@@ -503,7 +528,8 @@ class Input(unittest.TestCase):
             os.makedirs(os.path.join(d, 'tmp'))
             tif = os.path.join(d, name + '.tif')
             rasters.make_gradient(tif, w, h, lon, lat, pixel, epsg, kind, transparent)
-            run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), tif], cwd=d, capture_output=True,
+            run = subprocess.run([ENCODER, '--tmpdir', os.path.join(d, 'tmp'), '-o', os.path.join(d, 'test.img'), tif],
+                                 cwd=d, capture_output=True,
                                  text=True)
             cls.results[name] = (run, tif, os.path.join(d, 'test.img'))
 

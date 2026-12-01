@@ -403,7 +403,9 @@ void CGarminEncoder::exportSubfileTile(uint32_t xoff, uint32_t yoff, uint32_t xs
     uint32_t yoffTile = 0;
 
     CFileGmp gmpFile(subfileName);
-    gmpFile.addCopyright(options.map.copyright);
+    if (!options.map.copyright.empty()) {
+      gmpFile.addCopyright(options.map.copyright);
+    }
     gmpFile.setDrawPriority(options.map.drawPriority);
     // an empty top level above the levels holding the tiles
     // numbers only: adding a level re-sorts the levels and invalidates references to subdivisions

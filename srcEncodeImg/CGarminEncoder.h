@@ -52,12 +52,12 @@ struct CImage {
 
 /** Map identity; strings in codepage 1252, the copyright in UTF-8. */
 struct CMapInfo {
-  std::string mapname;                            ///< first subfile's map ID, 8 digits; empty: from the position
-  std::string description = "Taufers test map";   ///< IMG header and MPS map blocks, at most 50 characters
-  std::string familyName;                         ///< MPS product and mapset blocks; empty: description
-  std::string seriesName;                         ///< MPS map blocks; empty: description
-  std::string areaName;                           ///< MPS map blocks
-  std::string copyright = "Copyright <someone>";  ///< TRE3 copyright label, UTF-8
+  std::string mapname;      ///< first subfile's map ID, 8 digits; empty: from the position
+  std::string description;  ///< IMG header and MPS map blocks, 1 to 50 characters
+  std::string familyName;   ///< MPS product and mapset blocks; empty: description
+  std::string seriesName;   ///< MPS map blocks; empty: description
+  std::string areaName;     ///< MPS map blocks
+  std::string copyright;    ///< TRE3 copyright label, UTF-8; empty: none
   uint16_t familyId = 2300;
   uint16_t productId = 1;
   uint8_t drawPriority = 0x14;
